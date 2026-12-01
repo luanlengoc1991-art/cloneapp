@@ -1,31 +1,39 @@
+import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import type { AnalysisError } from "../domain/analysisErrorBase.js";
 import type { JsonValue } from "../domain/jsonValue.js";
 import { err, type Result } from "../domain/result.js";
+import {
+  ghidraCancelGraceFacts,
+  type GhidraCancelGrace,
+} from "../config/ghidraCancelGrace.js";
 import type { GhidraRequestOptions } from "./GhidraClientTypes.js";
 import {
   GhidraSessionError,
-  type GhidraSessionFailureKind,
+  isGhidraRemoteCancellation,
+  type GhidraSessionFailureFactory,
 } from "./GhidraSessionError.js";
 
 /** Result settled by one queued Ghidra Program request. */
-export type GhidraQueuedRequestResult = Result<JsonValue, GhidraSessionError>;
+type GhidraQueuedRequestResult = Result<JsonValue, GhidraSessionError>;
 /** Socket execution seam used after a request reaches the queue head. */
-export type GhidraRequestExecutor = (
+type GhidraRequestExecutor = (
   method: string,
   parameters: JsonValue,
   options: GhidraRequestOptions,
 ) => Promise<GhidraQueuedRequestResult>;
-/** Bind queue failures to the owning client's live diagnostics. */
-export type GhidraQueueFailureFactory = (
-  kind: GhidraSessionFailureKind,
-  message: string,
-  cause?: unknown,
-) => GhidraSessionError;
-
 /** Stop the provider session when an admitted operation is cancelled. */
-export type GhidraActiveCancellationHandler = () => Promise<
+type GhidraActiveCancellationHandler = () => Promise<
   Result<null, AnalysisError>
 >;
+/**
+ * Which active requests are first asked to stop, and for how long. Edits are
+ * never asked to stop: a reply racing the cancel could leave a committed
+ * change behind a cancelled call.
+ */
+interface GhidraRequestInterruption {
+  readonly interruptible: (method: string) => boolean;
+  readonly grace: GhidraCancelGrace;
+}
 
 interface QueuedRequest {
   readonly method: string;
@@ -43,8 +51,9 @@ export class GhidraRequestQueue {
 
   constructor(
     private readonly execute: GhidraRequestExecutor,
-    private readonly failure: GhidraQueueFailureFactory,
+    private readonly failure: GhidraSessionFailureFactory,
     private readonly onActiveCancellation: GhidraActiveCancellationHandler,
+    private readonly interruption?: GhidraRequestInterruption,
   ) {}
 
   /** Queue one request until it completes, is cancelled, or the session closes. */
@@ -56,19 +65,14 @@ export class GhidraRequestQueue {
     if (this.#closedFailure !== undefined)
       return Promise.resolve(err(this.#closedFailure));
     if (options.signal?.aborted === true)
-      return Promise.resolve(
-        err(this.failure("cancelled", "Ghidra request was cancelled")),
-      );
+      return Promise.resolve(err(this.#cancelled(options.signal)));
     return new Promise((resolve) => {
       let entry: QueuedRequest;
       const onAbort =
         options.signal === undefined
           ? undefined
           : () =>
-              this.#rejectQueued(
-                entry,
-                err(this.failure("cancelled", "Ghidra request was cancelled")),
-              );
+              this.#rejectQueued(entry, err(this.#cancelled(options.signal)));
       entry = {
         method,
         parameters,
@@ -103,65 +107,154 @@ export class GhidraRequestQueue {
     if (entry === undefined) return;
     this.#release(entry);
     if (entry.options.signal?.aborted === true) {
-      entry.resolve(
-        err(this.failure("cancelled", "Ghidra request was cancelled")),
-      );
+      entry.resolve(err(this.#cancelled(entry.options.signal)));
       this.#drain();
       return;
     }
     this.#active = true;
-    let executionSettled = false;
-    let activeCancellation: Promise<Result<null, AnalysisError>> | undefined;
-    const onAbort =
-      entry.options.signal === undefined
-        ? undefined
-        : () => {
-            if (executionSettled) return;
-            this.failQueued(
-              this.failure(
-                "process",
-                "Ghidra session closed after active request cancellation",
-              ),
-            );
-            activeCancellation = this.onActiveCancellation();
-          };
-    if (onAbort !== undefined)
-      entry.options.signal?.addEventListener("abort", onAbort, { once: true });
-    void this.execute(entry.method, entry.parameters, entry.options)
-      .then(async (result) => {
-        if (activeCancellation !== undefined) {
-          const primary = result.ok
-            ? this.failure("cancelled", "Ghidra request was cancelled")
-            : result.error;
-          try {
-            const cleanup = await activeCancellation;
-            if (!cleanup.ok)
-              result = err(this.#withCleanupFailure(primary, cleanup.error));
-          } catch (cause: unknown) {
-            result = err(this.#withUnexpectedCleanupRejection(primary, cause));
-          }
-        }
-        executionSettled = true;
-        entry.resolve(result);
-      })
-      .catch((cause: unknown) => {
-        executionSettled = true;
-        entry.resolve(
-          err(
-            this.failure(
-              "protocol",
-              "Ghidra serial request execution rejected unexpectedly",
-              cause,
-            ),
-          ),
-        );
-      })
+    void this.#executeEntry(entry)
+      .then(entry.resolve)
       .finally(() => {
-        if (entry.options.signal !== undefined && onAbort !== undefined)
-          entry.options.signal.removeEventListener("abort", onAbort);
         this.#active = false;
         if (this.#closedFailure === undefined) this.#drain();
       });
+  }
+
+  async #executeEntry(
+    entry: QueuedRequest,
+  ): Promise<GhidraQueuedRequestResult> {
+    const signal = entry.options.signal;
+    // An interruptible request is first asked to stop: `interrupt` writes the
+    // cancel, and the wire keeps waiting for the reply until `abandon` fires.
+    const interruption =
+      signal !== undefined &&
+      this.interruption?.interruptible(entry.method) === true
+        ? {
+            grace: this.interruption.grace,
+            interrupt: new AbortController(),
+            abandon: new AbortController(),
+          }
+        : undefined;
+    let grace: NodeJS.Timeout | undefined;
+    let cancellation:
+      | {
+          readonly failure: GhidraSessionError;
+          readonly cleanup: Promise<
+            | {
+                readonly kind: "returned";
+                readonly value: Result<null, AnalysisError>;
+              }
+            | { readonly kind: "rejected"; readonly cause: unknown }
+          >;
+        }
+      | undefined;
+    const closeSession = (graceExpired = false): void => {
+      if (cancellation !== undefined) return;
+      this.failQueued(
+        this.failure(
+          "process",
+          graceExpired && interruption !== undefined
+            ? `Ghidra session closed after active request cancellation: Ghidra did not answer the cancelled request within the cancel grace (${ghidraCancelGraceFacts(interruption.grace)}; set in the environment that starts REA)`
+            : "Ghidra session closed after active request cancellation",
+        ),
+      );
+      cancellation = {
+        failure: this.#cancelled(signal),
+        // Capture rejection immediately, including a synchronous callback throw.
+        // Execution and finalization may settle in either order.
+        cleanup: Promise.resolve()
+          .then(() => this.onActiveCancellation())
+          .then(
+            (value) => ({ kind: "returned", value }),
+            (cause: unknown) => ({ kind: "rejected", cause }),
+          ),
+      };
+      interruption?.abandon.abort(signal?.reason);
+    };
+    const onAbort = (): void => {
+      if (interruption === undefined) {
+        closeSession();
+        return;
+      }
+      interruption.interrupt.abort(signal?.reason);
+      grace = setTimeout(() => {
+        closeSession(true);
+      }, interruption.grace.graceMs);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      let result: GhidraQueuedRequestResult;
+      try {
+        result = await this.execute(
+          entry.method,
+          entry.parameters,
+          interruption === undefined
+            ? entry.options
+            : {
+                ...entry.options,
+                signal: interruption.abandon.signal,
+                interrupt: interruption.interrupt.signal,
+              },
+        );
+      } catch (cause: unknown) {
+        result = err(
+          cause instanceof GhidraSessionError
+            ? cause
+            : this.failure(
+                "protocol",
+                "Ghidra serial request execution rejected unexpectedly",
+                cause,
+              ),
+        );
+      }
+      if (
+        interruption !== undefined &&
+        cancellation === undefined &&
+        signal?.aborted === true
+      ) {
+        // A bridge reply shows the handler finished this request, so the
+        // session and the requests queued behind it stay. A reply that raced
+        // the cancel is still a cancelled call; an unrelated failure stays
+        // primary.
+        if (result.ok || isGhidraRemoteCancellation(result.error))
+          return err(this.#cancelled(signal));
+        if (result.error.kind === "remote") return result;
+        // No reply was observed, so nothing shows the bridge stopped.
+        closeSession();
+      }
+      if (cancellation === undefined) return result;
+      // An observed bridge reply stays primary, but it must carry the session
+      // close so its projection does not promise that the session is usable.
+      const primary = result.ok
+        ? cancellation.failure
+        : result.error.kind === "remote"
+          ? result.error.withConcurrentCancellation({
+              reason: signal?.reason,
+            })
+          : result.error;
+      const cleanup = await cancellation.cleanup;
+      if (cleanup.kind === "rejected")
+        return err(
+          this.#withUnexpectedCleanupRejection(primary, cleanup.cause),
+        );
+      return err(
+        cleanup.value.ok
+          ? primary
+          : primary.withCleanupFailure(cleanup.value.error),
+      );
+    } finally {
+      clearTimeout(grace);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  #cancelled(signal: AbortSignal | undefined): GhidraSessionError {
+    return this.failure(
+      "cancelled",
+      "Ghidra request was cancelled",
+      signal?.reason,
+      signal === undefined ? {} : { cancellation: { reason: signal.reason } },
+    );
   }
 
   #rejectQueued(entry: QueuedRequest, result: GhidraQueuedRequestResult): void {
@@ -172,50 +265,25 @@ export class GhidraRequestQueue {
     entry.resolve(result);
   }
 
-  #withCleanupFailure(
-    primary: GhidraSessionError,
-    cleanupFailure: AnalysisError,
-  ): GhidraSessionError {
-    return new GhidraSessionError(
-      primary.kind,
-      primary.message,
-      primary.diagnostics,
-      {
-        ...(primary.cause === undefined ? {} : { cause: primary.cause }),
-        ...(primary.timeoutMs === undefined
-          ? {}
-          : { timeoutMs: primary.timeoutMs }),
-        ...(primary.remoteCode === undefined
-          ? {}
-          : { remoteCode: primary.remoteCode }),
-        cleanupFailure,
-      },
-    );
-  }
-
   #withUnexpectedCleanupRejection(
     primary: GhidraSessionError,
     cause: unknown,
   ): GhidraSessionError {
     const described = this.failure(primary.kind, primary.message, cause);
     const rejection = described.diagnostics.failure_cause;
-    return new GhidraSessionError(
-      primary.kind,
-      primary.message,
+    const cleanupFailure = new ProviderCleanupError(
+      "ghidra",
+      ["Ghidra cancellation cleanup"],
       {
-        ...primary.diagnostics,
+        reason: "Cancellation cleanup rejected before release was confirmed",
         unexpected_cleanup_rejection: rejection ?? { type: typeof cause },
       },
-      {
-        ...(primary.cause === undefined ? {} : { cause: primary.cause }),
-        ...(primary.timeoutMs === undefined
-          ? {}
-          : { timeoutMs: primary.timeoutMs }),
-        ...(primary.remoteCode === undefined
-          ? {}
-          : { remoteCode: primary.remoteCode }),
-      },
+      { cause },
     );
+    return primary.withCleanupFailure(cleanupFailure, {
+      ...primary.diagnostics,
+      unexpected_cleanup_rejection: rejection ?? { type: typeof cause },
+    });
   }
 
   #release(entry: QueuedRequest): void {
